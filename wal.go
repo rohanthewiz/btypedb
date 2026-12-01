@@ -268,16 +268,19 @@ func readRecord(br *bufio.Reader, scratch *[]byte) (rec walRecord, size int64, o
 		return rec, 0, false, nil // corrupt
 	}
 
+	// The lengths are untrusted until the CRC passes, and a 9-byte header
+	// can claim up to 2 GiB. readBody grows the buffer only as bytes
+	// actually arrive, so a header promising more than the file holds
+	// costs about what the file holds, not what the header claims.
 	var body []byte
+	var e error
 	if scratch != nil {
-		if n := int(klen + vlen + recCRCSize); cap(*scratch) < n {
-			*scratch = make([]byte, n, max(n, 2*cap(*scratch)))
-		}
-		body = (*scratch)[:klen+vlen+recCRCSize]
+		body, e = readBody(br, *scratch, int(klen+vlen+recCRCSize))
+		*scratch = body // keep any growth for the next record
 	} else {
-		body = make([]byte, klen+vlen+recCRCSize)
+		body, e = readBody(br, nil, int(klen+vlen+recCRCSize))
 	}
-	if _, e := io.ReadFull(br, body); e != nil {
+	if e != nil {
 		if errors.Is(e, io.EOF) || errors.Is(e, io.ErrUnexpectedEOF) {
 			return rec, 0, false, nil // torn body
 		}
@@ -295,6 +298,61 @@ func readRecord(br *bufio.Reader, scratch *[]byte) (rec walRecord, size int64, o
 
 	rec = walRecord{op: op, key: body[:klen], val: body[klen : klen+vlen]}
 	return rec, recHeaderSize + klen + vlen + recCRCSize, true, nil
+}
+
+// bodyReadStep is the most readBody will allocate ahead of the bytes it
+// has actually read. Records up to this size, which is nearly all of
+// them, are still read with one allocation sized up front.
+const bodyReadStep = 1 << 20
+
+// readBody reads exactly n bytes from br and returns them as buf[:n],
+// reusing buf's capacity when it is large enough. On a short stream it
+// returns io.EOF or io.ErrUnexpectedEOF the way io.ReadFull does.
+//
+// n comes from a record header that has not been CRC-checked yet, so it
+// cannot be trusted to size an allocation. Up to bodyReadStep it is
+// allocated up front, as before. Past that, the buffer grows in
+// doubling steps as data arrives:
+//
+//	claimed n:  |------------------------------- 2 GiB --------------------------|
+//	on disk:    |-- 40 B --| EOF
+//	allocated:  |-- 1 MiB step --|      (old code: the full 2 GiB, zeroed)
+//
+// so the total allocated is bounded by about twice the bytes that really
+// exist, plus one step. A genuine large record pays for log2(n/step)
+// extra copies, which is noise next to reading and CRC-checking n bytes.
+func readBody(br *bufio.Reader, buf []byte, n int) ([]byte, error) {
+	if cap(buf) < n && n <= bodyReadStep {
+		// Small record: one allocation. A reused buffer at least doubles
+		// so a run of slowly growing records does not reallocate each
+		// time; that capacity was earned by records already read.
+		buf = make([]byte, 0, max(n, 2*cap(buf)))
+	}
+	if cap(buf) >= n {
+		buf = buf[:n]
+		_, err := io.ReadFull(br, buf)
+		return buf, err
+	}
+
+	// Large claimed length: fill what capacity we have, then grow by at
+	// most doubling (never past n) each time it is full. Every allocation
+	// is therefore backed by bytes already read, except the first step.
+	buf = buf[:0]
+	for len(buf) < n {
+		if len(buf) == cap(buf) {
+			grown := make([]byte, len(buf), min(n, max(2*cap(buf), bodyReadStep)))
+			copy(grown, buf)
+			buf = grown
+		}
+		m, err := io.ReadFull(br, buf[len(buf):cap(buf)])
+		buf = buf[:len(buf)+m]
+		if err != nil {
+			// A zero-byte read on a later step reports io.EOF rather than
+			// io.ErrUnexpectedEOF; the caller treats both as a torn body.
+			return buf, err
+		}
+	}
+	return buf, nil
 }
 
 // replayLog streams records from r, invoking apply for each valid one.
