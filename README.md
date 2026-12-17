@@ -80,6 +80,18 @@ sp, err := tx.Savepoint()
 // ... more tx writes ...
 err = tx.RollbackTo(sp) // discard writes since the mark; sp stays valid
 err = tx.Release(sp)    // or: drop the mark, keep the writes
+
+// Read views: a read-only Tx over this transaction as it stands now,
+// uncommitted writes included and later ones excluded (a statement's
+// snapshot, or a cursor's, inside a transaction). An O(1) COW copy
+// like a savepoint; it stays valid after tx finishes. Finish it with
+// Rollback.
+view, err := tx.ReadView()
+defer view.Rollback()
+
+// Point reads with a borrowed key (string-keyed stores): no string
+// allocation per lookup, and the buffer is free again on return.
+v, ok := btypedb.GetBytes(tx, keyBuf)
 ```
 
 Writable transactions serialize with each other (single writer) and hold
@@ -234,6 +246,7 @@ all-or-nothing: a tear anywhere inside it discards the whole group.
 - [x] **v0.1.0 prep**: btype version pin with guard test, power-loss fault-injection harness, `Keys()`/`Values()` iterators
 - [x] **v0.2.0 prep**: `Descend`/`Backward` reverse iteration, expired-aware `LiveLen`, group commit (fsync coalescing across concurrent writers), power-loss fault injection for the compaction temp-file/rename path
 - [x] **v0.3.0 prep**: `DescendIndexFrom` descending index pivots; compaction power-loss harness hardened with torn temp-file content and writes racing the compaction into the spliced tail
+- [x] **v0.12.0**: `Tx.ReadView` (a read-only snapshot of a transaction's own state), `GetBytes` (point reads with a borrowed `[]byte` key), `Tx.TracksReads`; point reads read the clock only for keys that have a deadline
 
 ## Crash safety testing
 

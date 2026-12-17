@@ -568,10 +568,10 @@ func (db *DB[K, V]) DeleteRange(min, max K) (int, error) {
 
 // Get returns the value stored under key. Expired keys read as absent.
 func (db *DB[K, V]) Get(key K) (value V, ok bool) {
-	now := time.Now().UnixNano()
 	db.mu.RLock()
 	defer db.mu.RUnlock()
-	return db.state.get(key, now)
+	// The clock is read only for a key with a deadline (see getNow).
+	return db.state.getNow(key)
 }
 
 // Contains reports whether key exists and has not expired.

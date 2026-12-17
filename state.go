@@ -2,6 +2,7 @@ package btypedb
 
 import (
 	"cmp"
+	"time"
 
 	"github.com/tidwall/btype"
 )
@@ -180,4 +181,36 @@ func (s *dbState[K, V]) get(k K, now int64) (V, bool) {
 		return zero, false
 	}
 	return v, true
+}
+
+// getNow is get with the clock read only when k carries a deadline.
+//
+// A point read used to take time.Now() before the lookup, for the TTL
+// check, whether or not anything in the store had a TTL. The clock read
+// cost as much as a sixth of a whole Get: bytdb's profile of an index
+// scan, one Get per entry, put it at 9% of all CPU. Reading the clock
+// after the deadline lookup instead skips it for every key without a
+// deadline, which is every key of a store that never sets one. The
+// expiry answer is unchanged: a deadline is compared with the time of
+// the read either way. A read whose clock is now taken a few
+// nanoseconds later can only see a key as expired that the earlier read
+// would have kept, which is the outcome of the same read issued a few
+// nanoseconds later.
+func (s *dbState[K, V]) getNow(k K) (V, bool) {
+	v, ok := s.data.Get(k)
+	if !ok || s.expiredNow(k) {
+		var zero V
+		return zero, false
+	}
+	return v, true
+}
+
+// expiredNow is expired with the clock read only when k has a deadline
+// (see getNow).
+func (s *dbState[K, V]) expiredNow(k K) bool {
+	if s.ttl.Len() == 0 {
+		return false
+	}
+	dl, ok := s.ttl.Get(k)
+	return ok && dl <= time.Now().UnixNano()
 }

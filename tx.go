@@ -6,6 +6,7 @@ import (
 	"errors"
 	"iter"
 	"time"
+	"unsafe"
 
 	"github.com/rohanthewiz/serr"
 )
@@ -85,6 +86,11 @@ type Tx[K cmp.Ordered, V any] struct {
 	// and publishes a wildcard ring entry that conflicts every
 	// overlapping-in-time transaction out. See MarkExclusive.
 	exclusive bool
+
+	// readsTo is set on a read view of a writable transaction (see
+	// ReadView): the view's reads are recorded on that transaction,
+	// whose Commit vouches for them. nil everywhere else.
+	readsTo *Tx[K, V]
 }
 
 // Begin starts a transaction. In the default mode a writable
@@ -232,10 +238,32 @@ func (tx *Tx[K, V]) TrackReads() {
 	tx.trackReads = true
 }
 
+// TracksReads reports whether MarkRead and MarkReadRange record
+// anything on this transaction: true only after TrackReads took effect
+// (a writable transaction in concurrent-writes mode). A layer that
+// builds keys in reused buffers needs it: a recorded key is kept until
+// Commit, so it must own its bytes, while a key that is only looked up
+// (GetBytes) can borrow them.
+//
+// A read view answers for its parent, whose read set its marks go to.
+func (tx *Tx[K, V]) TracksReads() bool {
+	if tx.done {
+		return false
+	}
+	if tx.readsTo != nil {
+		return tx.readsTo.TracksReads()
+	}
+	return tx.trackReads
+}
+
 // MarkRead records a point read (a Get or existence probe, hit or
 // miss — absence is information too) for serializable validation.
 // A no-op unless the transaction called TrackReads.
 func (tx *Tx[K, V]) MarkRead(key K) {
+	if tx.readsTo != nil && !tx.done {
+		tx.readsTo.MarkRead(key) // a view's reads are its parent's
+		return
+	}
 	if !tx.trackReads || tx.done {
 		return
 	}
@@ -251,6 +279,10 @@ func (tx *Tx[K, V]) MarkRead(key K) {
 // a phantom — a conflict. A no-op unless the transaction called
 // TrackReads.
 func (tx *Tx[K, V]) MarkReadRange(min, max K) {
+	if tx.readsTo != nil && !tx.done {
+		tx.readsTo.MarkReadRange(min, max) // a view's reads are its parent's
+		return
+	}
 	if !tx.trackReads || tx.done {
 		return
 	}
@@ -487,7 +519,7 @@ func (tx *Tx[K, V]) Delete(key K) (existed bool, err error) {
 	if err != nil {
 		return false, serr.Wrap(err, "encoding", "key")
 	}
-	visible := !tx.state.expired(key, time.Now().UnixNano())
+	visible := !tx.state.expiredNow(key)
 	tx.pending = appendRecord(tx.pending, opDelete, kb, nil)
 	tx.nops++
 	tx.state.delete(key)
@@ -556,7 +588,38 @@ func (tx *Tx[K, V]) Get(key K) (value V, ok bool) {
 	if tx.done {
 		return value, false
 	}
-	return tx.state.get(key, time.Now().UnixNano())
+	return tx.state.getNow(key)
+}
+
+// GetBytes is Get for a string-keyed transaction, with the key given as
+// bytes that it borrows instead of copying into a string.
+//
+// A caller that assembles keys in a reused buffer would otherwise pay a
+// heap allocation per lookup for the string conversion. bytdb fetches
+// one row per secondary-index entry this way, and that allocation was
+// one per entry in its index scans. The conversion here is
+// unsafe.String: no copy, so the bytes must not change while the call
+// runs, and the string must not outlive it. Get keeps that promise. A
+// lookup only compares the key against the tree's keys and stores
+// nothing, so the caller may reuse key as soon as GetBytes returns.
+// The promise is kept here, beside the lookup that has to honor it,
+// rather than in each caller's own unsafe conversion.
+//
+// Reuse one heap buffer across calls to make them allocation-free. A
+// stack buffer does not stay on the stack: btype's search runs through
+// a function value, which escape analysis cannot see into, so the key
+// is taken to escape and the buffer moves to the heap on every call.
+//
+// GetBytes records nothing for serializable validation. A caller that
+// tracks reads (TracksReads) marks the key itself, with a string it
+// owns: MarkRead keeps its key until Commit.
+func GetBytes[V any](tx *Tx[string, V], key []byte) (value V, ok bool) {
+	if len(key) == 0 {
+		// unsafe.String needs a valid pointer only for a non-empty
+		// slice; the empty key is its own string.
+		return tx.Get("")
+	}
+	return tx.Get(unsafe.String(unsafe.SliceData(key), len(key)))
 }
 
 // Contains reports whether key exists unexpired in the transaction's view.
