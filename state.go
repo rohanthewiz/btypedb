@@ -173,17 +173,8 @@ func (s *dbState[K, V]) expired(k K, now int64) bool {
 	return ok && dl <= now
 }
 
-// get returns k's value if present and not expired as of now.
-func (s *dbState[K, V]) get(k K, now int64) (V, bool) {
-	v, ok := s.data.Get(k)
-	if !ok || s.expired(k, now) {
-		var zero V
-		return zero, false
-	}
-	return v, true
-}
-
-// getNow is get with the clock read only when k carries a deadline.
+// getNow returns k's value if present and not expired, reading the
+// clock only when k carries a deadline.
 //
 // A point read used to take time.Now() before the lookup, for the TTL
 // check, whether or not anything in the store had a TTL. The clock read

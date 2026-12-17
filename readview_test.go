@@ -406,8 +406,13 @@ func TestReadViewHammer(t *testing.T) {
 					}{v, val}
 				}
 				// occ: the parent's ops do not touch the o* keys, so a
-				// moved head replays instead of conflicting.
-				if err := tx.Commit(); err != nil {
+				// moved head usually replays instead of conflicting. The
+				// churn writer commits thousands of times meanwhile,
+				// though, and once the validation ring has evicted part
+				// of the parent's span the commit conflicts by design
+				// (safety can no longer be proven). The views are what
+				// is under test, and they keep their state either way.
+				if err := tx.Commit(); err != nil && !(occ && errors.Is(err, ErrTxConflict)) {
 					t.Fatal(err)
 				}
 			}
