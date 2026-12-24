@@ -355,6 +355,17 @@ func readBody(br *bufio.Reader, buf []byte, n int) ([]byte, error) {
 	return buf, nil
 }
 
+// maxHeldBatch is replayLog's holdLimit: the most of one batch that
+// replay keeps in memory while it checks the rest. Nearly every
+// transaction is far smaller and is read once, at no extra cost.
+//
+// Reading a larger one twice is for memory, not speed. Opening a log that
+// one transaction wrote allocates less than half of what it did. It is
+// about 10% faster with small values, where holding costs an allocation
+// per record, and 25% slower (8 ms per 100 MB) with 2 KB ones, where
+// checksumming the bytes again costs more than that.
+const maxHeldBatch = 1 << 20
+
 // replayLog streams records from r, invoking apply for each valid one.
 // Records following a batch header are applied only if the whole batch
 // is intact, keeping multi-op transactions atomic across a crash.
@@ -370,17 +381,42 @@ func readBody(br *bufio.Reader, buf []byte, n int) ([]byte, error) {
 // replay without error. An apply failure (e.g. codec mismatch) is
 // returned as a hard error since the data itself is intact.
 //
-// reuse lets a record applied on its own (not a batch member) be read
-// into one buffer shared by all of them; apply must then not retain the
-// record's bytes, which the next record overwrites. Batch members are
-// held until the batch is known intact, so each keeps its own bytes.
-func replayLog(r io.Reader, reuse bool, apply func(rec walRecord) error) (validLen, parsedLen int64, err error) {
+// reuse lets records be read into one buffer shared by all of them;
+// apply must then not retain a record's bytes, which the next record
+// overwrites. Members of a held batch (below) keep their own bytes
+// either way.
+//
+// A batch cannot be applied until its last member has been seen intact.
+// Up to holdLimit bytes of it are held in memory for that. A larger one
+// is read twice instead:
+//
+//	≤ holdLimit   read, check, hold ─────────────▶ apply what is held
+//	> holdLimit   read, check, drop ──▶ section ─▶ read again, applying
+//	                                               each record as it comes
+//
+// Holding a large batch cost as much memory again as the data in it, on
+// top of what apply then built, and only for as long as Open ran: a
+// store loaded in one transaction needed twice its size to open. It
+// also came before the first apply, so a codec watching the memory it
+// decodes into (bytdb does, to refuse a store that does not fit) learned
+// of it too late. And a torn batch, which is what a process killed for
+// memory in the middle of a large commit leaves, was read into memory
+// only to be discarded.
+//
+// section returns a reader over the n bytes of the log at off, both
+// counted as this function's results are, from where r starts. It must
+// not disturb r.
+func replayLog(r io.Reader, section func(off, n int64) io.Reader, holdLimit int64, reuse bool, apply func(rec walRecord) error) (validLen, parsedLen int64, err error) {
 	br := bufio.NewReaderSize(r, 1<<20)
 	var off, parsed int64
 	var scratch *[]byte
 	if reuse {
 		scratch = new([]byte)
 	}
+	// For batch members that are only being checked. Nothing sees their
+	// bytes, so this one is shared whatever reuse says.
+	var checked []byte
+	var again *bufio.Reader // for second reads; made for the first of them
 	for {
 		rec, size, ok, err := readRecord(br, scratch)
 		if err != nil {
@@ -399,7 +435,7 @@ func replayLog(r io.Reader, reuse bool, apply func(rec walRecord) error) (validL
 			continue
 		}
 
-		// Batch: buffer the group, applying only if fully intact.
+		// Batch: check the group, applying only if fully intact.
 		if len(rec.val) != 8 {
 			// CRC-valid header with a malformed count: count past it as
 			// parsed (its bytes are intact) but stop applying here.
@@ -408,11 +444,16 @@ func replayLog(r io.Reader, reuse bool, apply func(rec walRecord) error) (validL
 		}
 		n := binary.LittleEndian.Uint64(rec.val)
 		batch := make([]walRecord, 0, min(n, 1024))
+		held := true // batch has every member so far
 		total := size
 		parsed = off + size
 		intact := true
 		for range n {
-			brec, bsize, bok, berr := readRecord(br, nil)
+			into := &checked
+			if held {
+				into = nil // a held member needs bytes of its own
+			}
+			brec, bsize, bok, berr := readRecord(br, into)
 			if berr != nil {
 				return off, parsed, berr
 			}
@@ -429,9 +470,14 @@ func replayLog(r io.Reader, reuse bool, apply func(rec walRecord) error) (validL
 				intact = false
 				break
 			}
-			batch = append(batch, brec)
 			total += bsize
 			parsed += bsize
+			if held && total-size > holdLimit {
+				batch, held = nil, false
+			}
+			if held {
+				batch = append(batch, brec)
+			}
 		}
 		if !intact {
 			return off, parsed, nil // torn mid-batch: discard the whole group
@@ -439,6 +485,31 @@ func replayLog(r io.Reader, reuse bool, apply func(rec walRecord) error) (validL
 		for _, brec := range batch {
 			if err := apply(brec); err != nil {
 				return off, parsed, serr.Wrap(err, "phase", "apply batch record", "offset", itoa64(off))
+			}
+		}
+		if !held {
+			sec := section(off+size, total-size)
+			if again == nil {
+				again = bufio.NewReaderSize(sec, 1<<20)
+			} else {
+				again.Reset(sec)
+			}
+			for range n {
+				brec, _, bok, berr := readRecord(again, scratch)
+				if berr != nil {
+					return off, parsed, berr
+				}
+				if !bok {
+					// Intact a moment ago. This is not a torn tail to be
+					// cut off: part of the batch has been applied, and the
+					// file or the disk under it is changing, so fail the
+					// open and leave the file alone.
+					return off, parsed, serr.New("batch read back differently the second time",
+						"offset", itoa64(off))
+				}
+				if err := apply(brec); err != nil {
+					return off, parsed, serr.Wrap(err, "phase", "apply batch record", "offset", itoa64(off))
+				}
 			}
 		}
 		off += total

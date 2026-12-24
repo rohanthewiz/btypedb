@@ -328,7 +328,10 @@ func Open[K cmp.Ordered, V any](path string, keyCodec Codec[K], valCodec Codec[V
 	// copy what they decode; anything else might keep a reference into
 	// it (see Codec.detached).
 	reuse := keyCodec.detached && valCodec.detached
-	validLen, parsedLen, err := replayLog(f, reuse, func(rec walRecord) error {
+	// Second reads of large batches go through ReadAt, which leaves the
+	// position replay is reading from where it is.
+	section := func(off, n int64) io.Reader { return io.NewSectionReader(f, dataStart+off, n) }
+	validLen, parsedLen, err := replayLog(f, section, maxHeldBatch, reuse, func(rec walRecord) error {
 		// Decrypt the value payload before decoding. For a plaintext log (or
 		// an opDelete, which is never sealed) openRecord passes the bytes
 		// through unchanged. A decrypt failure here is past the CRC, so it is
