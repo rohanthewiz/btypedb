@@ -8,10 +8,18 @@ name: ci
 on:
   push:
     branches: [main]
+    # Session docs and agent skills: no job reads them. A push that also
+    # touches anything else still runs.
+    paths-ignore:
+      - "ai_docs/**"
+      - ".claude/**"
   pull_request:
   schedule:
     # Nightly fuzzing only; the other jobs skip scheduled runs.
     - cron: "41 4 * * *"
+  # By hand, and before every release: the only run on main that includes
+  # macOS (see the test job), plus the fuzzing.
+  #   gh workflow run ci.yml --ref main
   workflow_dispatch:
 
 permissions:
@@ -27,7 +35,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest]
+        # Pushes to main test on Linux only. Development happens on a Mac,
+        # so Linux is what a push has not been tested on yet, and GitHub's
+        # macOS runners can be so scarce that the job is cancelled without
+        # starting, which marks a good run as failed. Pull requests and
+        # runs started by hand test both.
+        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
