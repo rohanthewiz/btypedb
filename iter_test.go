@@ -4,6 +4,7 @@ import (
 	"path/filepath"
 	"slices"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
@@ -144,40 +145,52 @@ func TestBackwardDescend(t *testing.T) {
 	}
 }
 
+// TestLiveLen: a key past its deadline leaves LiveLen at once, while Len
+// counts it until it is swept.
+//
+// It runs on synctest's fake clock because it needs a key that is live at
+// one check and expired at the next. On the real clock, the fsynced write
+// between SetTTL and the first check could outlast x's 15 ms on a busy
+// disk, and any longer TTL would only make that rarer. In the bubble time
+// moves only while every goroutine is blocked on something inside it, and
+// a file write or fsync does not count, so x expires in the Sleep and
+// nowhere else, however slow the disk.
 func TestLiveLen(t *testing.T) {
-	db := openStr(t, filepath.Join(t.TempDir(), "test.db"), WithSweepInterval(0))
-	defer db.Close()
+	synctest.Test(t, func(t *testing.T) {
+		db := openStr(t, filepath.Join(t.TempDir(), "test.db"), WithSweepInterval(0))
+		defer db.Close()
 
-	for _, k := range []string{"a", "b", "c"} {
-		if err := db.Set(k, "v"); err != nil {
+		for _, k := range []string{"a", "b", "c"} {
+			if err := db.Set(k, "v"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := db.SetTTL("x", "9", 15*time.Millisecond); err != nil {
 			t.Fatal(err)
 		}
-	}
-	if err := db.SetTTL("x", "9", 15*time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.SetTTL("y", "9", time.Hour); err != nil {
-		t.Fatal(err)
-	}
-	if got := db.LiveLen(); got != 5 {
-		t.Fatalf("LiveLen() = %d before expiry; want 5", got)
-	}
-	time.Sleep(30 * time.Millisecond) // x expires; no sweeper to remove it
-
-	if got := db.Len(); got != 5 {
-		t.Fatalf("Len() = %d; want 5 (expired key still counted)", got)
-	}
-	if got := db.LiveLen(); got != 4 {
-		t.Fatalf("LiveLen() = %d; want 4 (expired key excluded)", got)
-	}
-
-	err := db.View(func(tx *Tx[string, string]) error {
-		if got := tx.LiveLen(); got != 4 {
-			t.Errorf("tx.LiveLen() = %d; want 4", got)
+		if err := db.SetTTL("y", "9", time.Hour); err != nil {
+			t.Fatal(err)
 		}
-		return nil
+		if got := db.LiveLen(); got != 5 {
+			t.Fatalf("LiveLen() = %d before expiry; want 5", got)
+		}
+		time.Sleep(30 * time.Millisecond) // x expires; no sweeper to remove it
+
+		if got := db.Len(); got != 5 {
+			t.Fatalf("Len() = %d; want 5 (expired key still counted)", got)
+		}
+		if got := db.LiveLen(); got != 4 {
+			t.Fatalf("LiveLen() = %d; want 4 (expired key excluded)", got)
+		}
+
+		err := db.View(func(tx *Tx[string, string]) error {
+			if got := tx.LiveLen(); got != 4 {
+				t.Errorf("tx.LiveLen() = %d; want 4", got)
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
 	})
-	if err != nil {
-		t.Fatal(err)
-	}
 }

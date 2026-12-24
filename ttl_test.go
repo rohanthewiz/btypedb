@@ -3,49 +3,56 @@ package btypedb
 import (
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 )
 
+// TestTTLExpiryHidesKey: a key is readable until its deadline and absent
+// from every read after it, unswept. On the fake clock, so that the slow
+// part, an fsynced write between SetTTL and the first read, cannot use up
+// the 40 ms (see TestLiveLen).
 func TestTTLExpiryHidesKey(t *testing.T) {
-	db := openStr(t, filepath.Join(t.TempDir(), "test.db"), WithSweepInterval(0))
-	defer db.Close()
+	synctest.Test(t, func(t *testing.T) {
+		db := openStr(t, filepath.Join(t.TempDir(), "test.db"), WithSweepInterval(0))
+		defer db.Close()
 
-	if err := db.SetTTL("ephemeral", "v", 40*time.Millisecond); err != nil {
-		t.Fatal(err)
-	}
-	if err := db.Set("durable", "v"); err != nil {
-		t.Fatal(err)
-	}
-
-	if v, ok := db.Get("ephemeral"); !ok || v != "v" {
-		t.Fatalf("Get before expiry = %q, %v", v, ok)
-	}
-	if d, ok := db.TTL("ephemeral"); !ok || d <= 0 || d > 40*time.Millisecond {
-		t.Fatalf("TTL = %v, %v; want (0, 40ms]", d, ok)
-	}
-	if _, ok := db.TTL("durable"); ok {
-		t.Fatal("TTL reported for key without deadline")
-	}
-
-	time.Sleep(60 * time.Millisecond)
-
-	if _, ok := db.Get("ephemeral"); ok {
-		t.Fatal("expired key visible via Get")
-	}
-	if db.Contains("ephemeral") {
-		t.Fatal("expired key visible via Contains")
-	}
-	if _, ok := db.TTL("ephemeral"); ok {
-		t.Fatal("TTL reported for expired key")
-	}
-	for k := range db.All() {
-		if k == "ephemeral" {
-			t.Fatal("expired key visible via All")
+		if err := db.SetTTL("ephemeral", "v", 40*time.Millisecond); err != nil {
+			t.Fatal(err)
 		}
-	}
-	if !db.Contains("durable") {
-		t.Fatal("unrelated key affected by expiry")
-	}
+		if err := db.Set("durable", "v"); err != nil {
+			t.Fatal(err)
+		}
+
+		if v, ok := db.Get("ephemeral"); !ok || v != "v" {
+			t.Fatalf("Get before expiry = %q, %v", v, ok)
+		}
+		if d, ok := db.TTL("ephemeral"); !ok || d <= 0 || d > 40*time.Millisecond {
+			t.Fatalf("TTL = %v, %v; want (0, 40ms]", d, ok)
+		}
+		if _, ok := db.TTL("durable"); ok {
+			t.Fatal("TTL reported for key without deadline")
+		}
+
+		time.Sleep(60 * time.Millisecond)
+
+		if _, ok := db.Get("ephemeral"); ok {
+			t.Fatal("expired key visible via Get")
+		}
+		if db.Contains("ephemeral") {
+			t.Fatal("expired key visible via Contains")
+		}
+		if _, ok := db.TTL("ephemeral"); ok {
+			t.Fatal("TTL reported for expired key")
+		}
+		for k := range db.All() {
+			if k == "ephemeral" {
+				t.Fatal("expired key visible via All")
+			}
+		}
+		if !db.Contains("durable") {
+			t.Fatal("unrelated key affected by expiry")
+		}
+	})
 }
 
 func TestTTLPersistsAcrossReopen(t *testing.T) {
