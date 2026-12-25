@@ -17,8 +17,7 @@ on:
   schedule:
     # Nightly fuzzing only; the other jobs skip scheduled runs.
     - cron: "41 4 * * *"
-  # By hand, and before every release: the only run on main that includes
-  # macOS (see the test job), plus the fuzzing.
+  # By hand: every job, the fuzzing included.
   #   gh workflow run ci.yml --ref main
   workflow_dispatch:
 
@@ -35,12 +34,12 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # Pushes to main test on Linux only. Development happens on a Mac,
-        # so Linux is what a push has not been tested on yet, and GitHub's
-        # macOS runners can be so scarce that the job is cancelled without
-        # starting, which marks a good run as failed. Pull requests and
-        # runs started by hand test both.
-        os: ${{ fromJSON(github.event_name == 'push' && '["ubuntu-latest"]' || '["ubuntu-latest", "macos-latest"]') }}
+        # Linux only for now. GitHub's macOS runners have been so scarce
+        # that the job was cancelled without starting, which marks a good
+        # run as failed. Development happens on a Mac, so macOS is tested
+        # there, before each release at the latest. To bring it back, add
+        # macos-latest here.
+        os: [ubuntu-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
